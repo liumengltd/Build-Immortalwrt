@@ -1,10 +1,10 @@
-name: Build ImmortalWrt ER-X 24.10.4
+name: Build ImmortalWrt ER-X 24.10.4 (FRP TOML LuCI)
 
 on:
   workflow_dispatch:
   push:
     branches:
-      - er-x
+      - er-x-custom-frpc-ui
 
 jobs:
   build:
@@ -30,7 +30,316 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Generate .config for ER-X with TurboACC / UPnP / ARP绑定 / FRP LuCI
+      - name: Add custom LuCI FRP TOML app (luci-app-frpc-toml)
+        working-directory: immortalwrt
+        run: |
+          mkdir -p package/luci-app-frpc-toml
+          cat > package/luci-app-frpc-toml/Makefile << 'EOF'
+          include $(TOPDIR)/rules.mk
+
+          LUCI_TITLE:=LuCI support for FRPC (TOML)
+          LUCI_PKGARCH:=all
+          LUCI_DEPENDS:=+luci-compat
+
+          PKG_NAME:=luci-app-frpc-toml
+          PKG_VERSION:=0.1
+          PKG_RELEASE:=1
+
+          include $(TOPDIR)/feeds/luci/luci.mk
+
+          # call BuildPackage - OpenWrt buildroot signature
+          EOF
+
+          # Controller
+          mkdir -p package/luci-app-frpc-toml/luasrc/controller
+          cat > package/luci-app-frpc-toml/luasrc/controller/frpc_toml.lua << 'EOF'
+          module("luci.controller.frpc_toml", package.seeall)
+
+          function index()
+              if not nixio.fs.access("/etc/config/frpctoml") then
+                  return
+              end
+
+              entry({"admin", "services", "frpc_toml"}, cbi("frpc_toml/main"), _("FRP (TOML)"), 60).dependent = true
+          end
+          EOF
+
+          # CBI model
+          mkdir -p package/luci-app-frpc-toml/luasrc/model/cbi/frpc_toml
+          cat > package/luci-app-frpc-toml/luasrc/model/cbi/frpc_toml/main.lua << 'EOF'
+          local sys  = require "luci.sys"
+          local uci  = require "luci.model.uci".cursor()
+          local m    = Map("frpctoml", translate("FRP (TOML)"),
+                          translate("Configure FRPC 0.63.0 using TOML generated from UCI. ") ..
+                          translate("Advanced features can be added via the Extra TOML field."))
+
+          -- Global settings
+          local s = m:section(TypedSection, "general", translate("General Settings"))
+          s.anonymous = true
+
+          local enabled = s:option(Flag, "enabled", translate("Enable"))
+          enabled.default = "1"
+
+          local server_addr = s:option(Value, "server_addr", translate("Server Address"))
+          server_addr.datatype = "host"
+          server_addr.placeholder = "example.com"
+
+          local server_port = s:option(Value, "server_port", translate("Server Port"))
+          server_port.datatype = "port"
+          server_port.placeholder = "7000"
+
+          local auth_token = s:option(Value, "auth_token", translate("Auth Token"))
+          auth_token.password = true
+
+          local user = s:option(Value, "user", translate("User"))
+          user.placeholder = ""
+
+          local log_level = s:option(ListValue, "log_level", translate("Log Level"))
+          log_level:value("info", "info")
+          log_level:value("warn", "warn")
+          log_level:value("error", "error")
+          log_level:value("debug", "debug")
+          log_level.default = "info"
+
+          local log_file = s:option(Value, "log_file", translate("Log File"))
+          log_file.placeholder = "/var/log/frpc.log"
+
+          local transport = s:option(ListValue, "transport", translate("Transport Protocol"))
+          transport:value("tcp", "tcp")
+          transport:value("kcp", "kcp")
+          transport:value("quic", "quic")
+          transport.default = "tcp"
+
+          local tls_enable = s:option(Flag, "tls_enable", translate("Enable TLS"))
+          tls_enable.default = "0"
+
+          local extra_common = s:option(TextValue, "extra_common_toml", translate("Extra [common] TOML"),
+                                        translate("Raw TOML lines appended to [common] section."))
+          extra_common.rows = 4
+          extra_common.wrap = "off"
+
+          -- Proxy settings
+          local p = m:section(TypedSection, "proxy", translate("Proxies"))
+          p.addremove = true
+          p.anonymous = false
+          p.template  = "cbi/tsection"
+
+          local pname = p:option(Value, "name", translate("Name"))
+          pname.datatype = "hostname"
+
+          local ptype = p:option(ListValue, "ptype", translate("Type"))
+          ptype:value("tcp", "tcp")
+          ptype:value("udp", "udp")
+          ptype:value("http", "http")
+          ptype:value("https", "https")
+          ptype:value("stcp", "stcp")
+          ptype:value("xtcp", "xtcp")
+          ptype.default = "tcp"
+
+          local local_ip = p:option(Value, "local_ip", translate("Local IP"))
+          local_ip.placeholder = "127.0.0.1"
+
+          local local_port = p:option(Value, "local_port", translate("Local Port"))
+          local_port.datatype = "port"
+
+          local remote_port = p:option(Value, "remote_port", translate("Remote Port"))
+          remote_port.datatype = "port"
+          remote_port.placeholder = "0"
+
+          local domain = p:option(Value, "domain", translate("Custom Domain"))
+          domain.placeholder = "sub.example.com"
+
+          local locations = p:option(Value, "locations", translate("HTTP Locations"),
+                                     translate("Comma separated, e.g. /,/admin"))
+          locations.placeholder = "/"
+
+          local use_encryption = p:option(Flag, "use_encryption", translate("Use Encryption"))
+          use_encryption.default = "0"
+
+          local use_compression = p:option(Flag, "use_compression", translate("Use Compression"))
+          use_compression.default = "0"
+
+          local extra = p:option(TextValue, "extra_toml", translate("Extra Proxy TOML"),
+                                 translate("Raw TOML lines appended to this proxy block."))
+          extra.rows = 4
+          extra.wrap = "off"
+
+          -- A small hint
+          function m.on_commit(self)
+              -- generate TOML on commit via init script or external helper if desired
+              sys.call("/etc/init.d/frpc-toml enabled && /etc/init.d/frpc-toml restart >/dev/null 2>&1")
+          end
+
+          return m
+          EOF
+
+          # Root files: default config, init script, generator
+          mkdir -p package/luci-app-frpc-toml/root/etc/config
+          cat > package/luci-app-frpc-toml/root/etc/config/frpctoml << 'EOF'
+          config general 'general'
+              option enabled '0'
+              option server_addr 'example.com'
+              option server_port '7000'
+              option log_level 'info'
+              option log_file '/var/log/frpc.log'
+              option transport 'tcp'
+              option tls_enable '0'
+              option auth_token ''
+              option user ''
+              option extra_common_toml ''
+
+          # example proxy
+          # config proxy
+          #     option name 'ssh'
+          #     option ptype 'tcp'
+          #     option local_ip '127.0.0.1'
+          #     option local_port '22'
+          #     option remote_port '6000'
+          #     option use_encryption '0'
+          #     option use_compression '0'
+          #     option extra_toml ''
+          EOF
+
+          mkdir -p package/luci-app-frpc-toml/root/etc/init.d
+          cat > package/luci-app-frpc-toml/root/etc/init.d/frpc-toml << 'EOF'
+          #!/bin/sh /etc/rc.common
+          START=95
+          STOP=5
+          USE_PROCD=1
+
+          CONF_UCI="frpctoml"
+          CONF_TOML="/etc/frp/frpc.toml"
+          BIN_FRPC="/usr/bin/frpc"
+          GEN="/usr/bin/gen-frpc-toml"
+
+          start_service() {
+              [ -x "$BIN_FRPC" ] || return 1
+              [ -x "$GEN" ] || return 1
+
+              # check enabled
+              enabled="$(uci -q get ${CONF_UCI}.general.enabled)"
+              [ "$enabled" = "1" ] || return 0
+
+              mkdir -p "$(dirname "$CONF_TOML")"
+              $GEN "$CONF_TOML" || return 1
+
+              procd_open_instance
+              procd_set_param command "$BIN_FRPC" -c "$CONF_TOML"
+              procd_set_param respawn
+              procd_close_instance
+          }
+          EOF
+          chmod +x package/luci-app-frpc-toml/root/etc/init.d/frpc-toml
+
+          mkdir -p package/luci-app-frpc-toml/root/usr/bin
+          cat > package/luci-app-frpc-toml/root/usr/bin/gen-frpc-toml << 'EOF'
+          #!/bin/sh
+          # Generate /etc/frp/frpc.toml from UCI config "frpctoml"
+
+          CONF_UCI="frpctoml"
+          OUT="${1:-/etc/frp/frpc.toml}"
+
+          uci_get() {
+              uci -q get "${CONF_UCI}.$1.$2"
+          }
+
+          gen_common() {
+              server_addr="$(uci_get general server_addr)"
+              server_port="$(uci_get general server_port)"
+              log_level="$(uci_get general log_level)"
+              log_file="$(uci_get general log_file)"
+              transport="$(uci_get general transport)"
+              tls_enable="$(uci_get general tls_enable)"
+              auth_token="$(uci_get general auth_token)"
+              user="$(uci_get general user)"
+              extra_common="$(uci_get general extra_common_toml)"
+
+              {
+                  echo "[common]"
+                  [ -n "$server_addr" ] && echo "serverAddr = \"$server_addr\""
+                  [ -n "$server_port" ] && echo "serverPort = $server_port"
+                  [ -n "$log_level" ] && echo "logLevel = \"$log_level\""
+                  [ -n "$log_file" ] && echo "logFile = \"$log_file\""
+                  [ -n "$transport" ] && echo "transport.protocol = \"$transport\""
+                  [ "$tls_enable" = "1" ] && echo "tls.enable = true"
+                  [ -n "$auth_token" ] && echo "auth.token = \"$auth_token\""
+                  [ -n "$user" ] && echo "user = \"$user\""
+
+                  # extra raw lines
+                  [ -n "$extra_common" ] && echo "$extra_common"
+                  echo
+              } >> "$OUT"
+          }
+
+          gen_proxy() {
+              # list all sections of type 'proxy'
+              for sec in $(uci -q show "$CONF_UCI" | sed -n "s/^${CONF_UCI}\.\([^=]*\)=proxy.*/\1/p"); do
+                  name="$(uci_get "$sec" name)"
+                  [ -z "$name" ] && continue
+                  ptype="$(uci_get "$sec" ptype)"
+                  local_ip="$(uci_get "$sec" local_ip)"
+                  local_port="$(uci_get "$sec" local_port)"
+                  remote_port="$(uci_get "$sec" remote_port)"
+                  domain="$(uci_get "$sec" domain)"
+                  locations="$(uci_get "$sec" locations)"
+                  use_encryption="$(uci_get "$sec" use_encryption)"
+                  use_compression="$(uci_get "$sec" use_compression)"
+                  extra_toml="$(uci_get "$sec" extra_toml)"
+
+                  {
+                      echo "[[proxies]]"
+                      echo "name = \"$name\""
+                      [ -n "$ptype" ] && echo "type = \"$ptype\""
+                      [ -n "$local_ip" ] && echo "localIP = \"$local_ip\""
+                      [ -n "$local_port" ] && echo "localPort = $local_port"
+                      [ -n "$remote_port" ] && echo "remotePort = $remote_port"
+
+                      case "$ptype" in
+                          http|https)
+                              [ -n "$domain" ] && echo "customDomains = [\"$domain\"]"
+                              if [ -n "$locations" ]; then
+                                  # split by comma
+                                  printf "locations = ["
+                                  first=1
+                                  IFS=',' 
+                                  for loc in $locations; do
+                                      loc="$(echo "$loc" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+                                      [ -z "$loc" ] && continue
+                                      if [ $first -eq 1 ]; then
+                                          printf "\"%s\"" "$loc"
+                                          first=0
+                                      else
+                                          printf ", \"%s\"" "$loc"
+                                      fi
+                                  done
+                                  unset IFS
+                                  echo "]"
+                              fi
+                          ;;
+                      esac
+
+                      [ "$use_encryption" = "1" ] && echo "transport.useEncryption = true"
+                      [ "$use_compression" = "1" ] && echo "transport.useCompression = true"
+
+                      [ -n "$extra_toml" ] && echo "$extra_toml"
+
+                      echo
+                  } >> "$OUT"
+              done
+          }
+
+          main() {
+              mkdir -p "$(dirname "$OUT")"
+              : > "$OUT" || exit 1
+              gen_common
+              gen_proxy
+          }
+
+          main "$@"
+          EOF
+          chmod +x package/luci-app-frpc-toml/root/usr/bin/gen-frpc-toml
+
+      - name: Generate .config (ER-X + TurboACC + UPnP + FRP TOML LuCI)
         working-directory: immortalwrt
         run: |
           cat > .config << 'EOF'
@@ -44,6 +353,7 @@ jobs:
           CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
           CONFIG_PACKAGE_luci-theme-bootstrap=y
           CONFIG_PACKAGE_luci-app-opkg=y
+          CONFIG_PACKAGE_luci-compat=y
 
           # PPPoE 宽带拨号
           CONFIG_PACKAGE_ppp=y
@@ -57,9 +367,8 @@ jobs:
           # ARP 绑定
           CONFIG_PACKAGE_luci-app-arpbind=y
 
-          # FRP LuCI 管理界面（frpc）+ 中文
-          CONFIG_PACKAGE_luci-app-frpc=y
-          CONFIG_PACKAGE_luci-i18n-frpc-zh-cn=y
+          # 自定义 FRP TOML LuCI
+          CONFIG_PACKAGE_luci-app-frpc-toml=y
 
           # Turbo ACC 网络加速（ImmortalWrt 自带）
           CONFIG_PACKAGE_luci-app-turboacc=y
@@ -90,7 +399,6 @@ jobs:
           wget -q https://github.com/fatedier/frp/releases/download/v${FRP_VER}/${FRP_TAR}
           tar -xzf ${FRP_TAR}
 
-          # 只放置 frpc 二进制，配置和启动全交给 luci-app-frpc 管理
           mkdir -p files/usr/bin
           cp "${FRP_DIR}/frpc" files/usr/bin/frpc
           chmod +x files/usr/bin/frpc
@@ -99,7 +407,7 @@ jobs:
         working-directory: immortalwrt
         run: |
           echo "==== .config (filtered) ===="
-          grep -E 'TARGET_ramips|ubnt_edgerouter-x|luci-app|TURBOACC|ppp|dnsmasq|miniupnpd|arpbind|frpc' .config || true
+          grep -E 'TARGET_ramips|ubnt_edgerouter-x|luci-app|frpc-toml|TURBOACC|ppp|dnsmasq|miniupnpd|arpbind' .config || true
 
       - name: Build firmware
         working-directory: immortalwrt
@@ -112,7 +420,7 @@ jobs:
       - name: Upload firmware artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: immortalwrt-24.10.4-erx
+          name: immortalwrt-24.10.4-erx-frp-toml
           path: |
             immortalwrt/bin/targets/ramips/mt7621/
             immortalwrt/bin/packages/
